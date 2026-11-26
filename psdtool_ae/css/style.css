@@ -72,6 +72,8 @@ body {
 
 #btn-settings {
 	background-color: transparent;
+	/* 列数 (4 列 / 狭い幅では 2 列) にかかわらず右端の列に置く */
+	grid-column: -2 / -1;
 }
 
 #btn-settings:hover {

@@ -204,6 +204,26 @@ function scanPropsForMove(propGroup, time, layerChain, isShift) {
 	}
 }
 
+// ---------------------------------------------------------------
+// フレーム境界への丸め
+// ---------------------------------------------------------------
+// AE はフレーム k を時刻 k × フレーム長 で評価するため、それよりわずかでも後ろにあるキーは
+// フレーム k では効かず 1 フレーム遅れて見える (タイムライン上はフレーム k に表示される)。
+// フレーム時刻は必ず「整数フレーム番号 × フレーム長」で作り、小数の桁で丸めないこと。
+
+// この割合 (フレーム長に対する) 未満のずれは計算誤差とみなしてフレーム境界に合わせる
+var FRAME_SNAP_NEAR_RATIO = 0.01;
+
+function snapTimeToFrame(time, frameDuration) {
+	return Math.round(time / frameDuration) * frameDuration;
+}
+
+// フレーム境界のごく近くにある時刻だけ境界に合わせ、意図してフレーム間にある時刻はそのままにする
+function snapTimeToFrameIfNear(time, frameDuration) {
+	var snapped = snapTimeToFrame(time, frameDuration);
+	return Math.abs(snapped - time) < frameDuration * FRAME_SNAP_NEAR_RATIO ? snapped : time;
+}
+
 function localTimeToRootTime(localTime, layerChain) {
 	var time = localTime;
 	for (var j = layerChain.length - 1; j >= 0; j--) {
@@ -267,7 +287,9 @@ function moveKeyframesToCurrentTime() {
 			var item = data.originalItem;
 			var prop = item.property;
 
-			var newRootTime = data.oldRootTime + offsetRootTime;
+			// 元のキーがフレーム境界からわずかにずれていた場合や、プリコンプ間の変換誤差で
+			// フレーム時刻の直後に置かれると 1 フレーム遅れるため、ルートのフレーム境界に合わせる
+			var newRootTime = snapTimeToFrameIfNear(data.oldRootTime + offsetRootTime, rootComp.frameDuration);
 			var newLocalTime = rootTimeToLocalTime(newRootTime, item.layerChain);
 
 			var kAttr = extractKeyframeData(prop, item.keyIndex);
@@ -368,7 +390,11 @@ function applyKeyframeData(prop, data) {
 	var newKeyIndex = prop.addKey(data.newLocalTime);
 	if (data.value !== null) prop.setValueAtKey(newKeyIndex, data.value);
 
-	if (data.inTempEase && data.outTempEase) prop.setTemporalEaseAtKey(newKeyIndex, data.inTempEase, data.outTempEase);
+	// ソーステキストなど停止補間しか使えないプロパティでは、イーズや時間的連続性を設定すると
+	// 「イーズには BEZIER 補間が必要」のエラーになるため、ベジェが使える場合だけ設定する
+	var canBezier = prop.isInterpolationTypeValid(KeyframeInterpolationType.BEZIER);
+
+	if (canBezier && data.inTempEase && data.outTempEase) prop.setTemporalEaseAtKey(newKeyIndex, data.inTempEase, data.outTempEase);
 	prop.setInterpolationTypeAtKey(newKeyIndex, data.inInterp, data.outInterp);
 
 	if (data.isSpatial) {
@@ -380,8 +406,175 @@ function applyKeyframeData(prop, data) {
 		try { prop.setRovingAtKey(newKeyIndex, data.roving); } catch (e) { }
 	}
 
-	prop.setTemporalContinuousAtKey(newKeyIndex, data.tempCont);
-	prop.setTemporalAutoBezierAtKey(newKeyIndex, data.tempAuto);
+	if (canBezier) {
+		prop.setTemporalContinuousAtKey(newKeyIndex, data.tempCont);
+		prop.setTemporalAutoBezierAtKey(newKeyIndex, data.tempAuto);
+	}
+}
+
+// ---------------------------------------------------------------
+// 選択キーフレームのフレームスナップ
+// ---------------------------------------------------------------
+
+// 選択中のキーフレームを、アクティブコンポの最寄りのフレームへ移動する。
+// 補間・イーズ等の属性は保ったまま、選択状態も移動後のキーに付け直す。
+function snapSelectedKeyframesToFrame() {
+	var comp = app.project.activeItem;
+	if (!comp || !(comp instanceof CompItem)) {
+		return JSON.stringify({ status: "error", message: "コンポジションがアクティブではありません" });
+	}
+
+	var props = snapCollectSelectedProps(comp);
+	if (props.length === 0) {
+		return JSON.stringify({ status: "error", message: "キーフレームが選択されていません" });
+	}
+
+	var result = { status: "success", snapped: 0, aligned: 0, merged: 0, failed: 0, errors: [] };
+	app.beginUndoGroup("キーフレームをフレームにスナップ");
+	try {
+		for (var i = 0; i < props.length; i++) {
+			try {
+				snapKeysOfProperty(props[i], comp.frameDuration, result);
+			} catch (e) {
+				result.failed++;
+				result.errors.push(snapPropLabel(props[i]) + ": " + e.toString());
+			}
+		}
+	} finally {
+		app.endUndoGroup();
+	}
+	return JSON.stringify(result);
+}
+
+// キーフレームが選択されているプロパティを集める。
+// 通常は comp.selectedProperties で足りるが、取れない場合は全レイヤーを走査する
+function snapCollectSelectedProps(comp) {
+	var props = [];
+	var sel = comp.selectedProperties;
+	for (var i = 0; i < sel.length; i++) {
+		if (snapHasSelectedKeys(sel[i])) props.push(sel[i]);
+	}
+	if (props.length === 0) {
+		for (var l = 1; l <= comp.numLayers; l++) {
+			snapScanGroup(comp.layer(l), props);
+		}
+	}
+	return props;
+}
+
+function snapHasSelectedKeys(prop) {
+	if (prop.propertyType !== PropertyType.PROPERTY) return false;
+	if (prop.numKeys === 0) return false;
+	var keys = prop.selectedKeys;
+	return keys && keys.length > 0;
+}
+
+function snapScanGroup(group, props) {
+	var n = group.numProperties;
+	if (!n) return;
+	for (var i = 1; i <= n; i++) {
+		var prop;
+		try { prop = group.property(i); } catch (e) { continue; }
+		if (!prop) continue;
+		if (prop.propertyType === PropertyType.PROPERTY) {
+			if (snapHasSelectedKeys(prop)) props.push(prop);
+		} else {
+			snapScanGroup(prop, props);
+		}
+	}
+}
+
+// エラー表示用に "レイヤー名 > プロパティ名" を作る
+function snapPropLabel(prop) {
+	try {
+		return prop.propertyGroup(prop.propertyDepth).name + " > " + prop.name;
+	} catch (e) {
+		return prop.name;
+	}
+}
+
+// 指定時刻 (許容誤差内) にあるキーの正確な時刻を返す。無ければ null
+function snapExistingKeyTime(prop, time, tolerance) {
+	if (prop.numKeys === 0) return null;
+	var idx = prop.nearestKeyIndex(time);
+	var t = prop.keyTime(idx);
+	return Math.abs(t - time) < tolerance ? t : null;
+}
+
+// キーの属性を読み出す。補間情報を持たないプロパティ (マーカー等) は値だけ持つ
+function snapExtractKey(prop, keyIndex) {
+	var data = extractKeyframeData(prop, keyIndex);
+	if (data) {
+		data.valueOnly = false;
+		return data;
+	}
+	return { valueOnly: true, value: prop.keyValue(keyIndex) };
+}
+
+function snapKeysOfProperty(prop, frameDuration, result) {
+	// フレーム時刻よりわずかでも後ろにあるキーは、そのフレームでは効かず 1 フレーム遅れて見える。
+	// そのため「フレーム上にある」とみなすのは浮動小数点誤差程度のずれだけにする
+	var tolerance = 1e-9;
+	// 既存キーとの重なり判定用 (この範囲の既存キーは同じフレームのキーとみなして置き換える)
+	var mergeTolerance = frameDuration * 0.001;
+	var selected = prop.selectedKeys;
+	var moves = [];
+	for (var i = 0; i < selected.length; i++) {
+		var idx = selected[i];
+		var t = prop.keyTime(idx);
+		var snapped = snapTimeToFrame(t, frameDuration);
+		if (Math.abs(snapped - t) < tolerance) {
+			result.aligned++;
+			continue;
+		}
+		var data = snapExtractKey(prop, idx);
+		data.oldKeyIndex = idx;
+		data.newLocalTime = snapped;
+		data.distance = Math.abs(snapped - t);
+		moves.push(data);
+	}
+	if (moves.length === 0) return;
+
+	// インデックスがずれないよう後ろから削除する
+	moves.sort(function (a, b) { return b.oldKeyIndex - a.oldKeyIndex; });
+	for (var r = 0; r < moves.length; r++) {
+		prop.removeKey(moves[r].oldKeyIndex);
+	}
+
+	// 同じフレームに複数のキーが集まった場合は、元々そのフレームに最も近かったキーを残す
+	// (遠い順に追加し、近いキーで上書きする)
+	moves.sort(function (a, b) { return b.distance - a.distance; });
+	for (var m = 0; m < moves.length; m++) {
+		var move = moves[m];
+		// 同じフレームに既存キーがある場合は上書きする。
+		// 既存キーがフレーム時刻からわずかにずれていると別のキーとして並んでしまうので、先に削除する
+		var existing = snapExistingKeyTime(prop, move.newLocalTime, mergeTolerance);
+		if (existing !== null) {
+			if (Math.abs(existing - move.newLocalTime) >= tolerance) {
+				prop.removeKey(prop.nearestKeyIndex(existing));
+			}
+			result.merged++;
+		}
+		try {
+			if (move.valueOnly) {
+				prop.setValueAtTime(move.newLocalTime, move.value);
+			} else {
+				applyKeyframeData(prop, move);
+			}
+			result.snapped++;
+		} catch (e) {
+			result.failed++;
+			result.errors.push(snapPropLabel(prop) + ": " + e.toString());
+		}
+	}
+
+	// 移動後のキーを選択し直す
+	for (var s = 0; s < moves.length; s++) {
+		try {
+			var newIdx = prop.nearestKeyIndex(moves[s].newLocalTime);
+			prop.setSelectedAtKey(newIdx, true);
+		} catch (e) { }
+	}
 }
 
 function removeKeyframesAtCurrentTime(isShift, isSelectedOnly) {
@@ -726,223 +919,6 @@ function applyBatchVisibility(compId, visibilityData) {
 	return JSON.stringify({ status: "success" });
 }
 
-var g_capturedKeyframes = [];
-
-function captureKeyframes() {
-	try {
-		var comp = app.project.activeItem;
-		if (!(comp instanceof CompItem)) {
-			return JSON.stringify({ status: 'error', message: 'コンポジションを選択してください。' });
-		}
-
-		g_capturedKeyframes = [];
-		// 再帰的に検索 (初期チェーンは空)
-		scanLayersRecursive(comp, comp.time, []);
-
-		return JSON.stringify({ status: 'success', count: g_capturedKeyframes.length });
-	} catch (e) {
-		return JSON.stringify({ status: 'error', message: e.toString() + ' (Line: ' + e.line + ')' });
-	}
-}
-
-function scanLayersRecursive(comp, currentTime, layerChain) {
-	for (var i = 1; i <= comp.numLayers; i++) {
-		var layer = comp.layer(i);
-
-		// 可視レイヤーのみ、あるいは選択レイヤーのみ？ -> 全レイヤー対象
-
-		if (layer.source instanceof CompItem) {
-			// プリコンポジションの場合 (レイヤー自体のプロパティもスキャンする)
-			scanProperties(layer, currentTime, layerChain);
-
-			// 内部時間の計算
-			var childTime;
-			if (layer.timeRemapEnabled) {
-				// タイムリマップ有効時
-				childTime = layer.property('Time Remap').valueAtTime(currentTime, false);
-			} else {
-				// 通常時: (親時間 - 開始時間) * (100 / ストレッチ)
-				childTime = (currentTime - layer.startTime) * (100 / layer.stretch);
-			}
-
-			// 子コンポジションへ再帰 (チェーンにこのレイヤーを追加)
-			var newChain = layerChain.concat(layer);
-			scanLayersRecursive(layer.source, childTime, newChain);
-
-		} else {
-			// 通常レイヤー
-			scanProperties(layer, currentTime, layerChain);
-		}
-	}
-}
-
-function scanProperties(propGroup, time, layerChain) {
-	var numProps = 0;
-	try { numProps = propGroup.numProperties; } catch (e) { return; }
-
-	for (var i = 1; i <= numProps; i++) {
-		var prop = propGroup.property(i);
-
-		if (prop.propertyType === PropertyType.PROPERTY) {
-			// プロパティの場合、キーフレームがあるかチェック
-			if (prop.numKeys > 0) {
-				// 指定時間の近くにキーフレームがあるか？
-				var nearestKeyIndex = 0;
-				try { nearestKeyIndex = prop.nearestKeyIndex(time); } catch (e) { continue; }
-
-				if (nearestKeyIndex > 0) {
-					var keyTime = prop.keyTime(nearestKeyIndex);
-					// 許容誤差 (0.001s)
-					var epsilon = 0.001;
-					if (Math.abs(keyTime - time) < epsilon) {
-						try {
-							// ユーザー要件: "collects keyframes at the 'current playback head position' ... moves to the 'new current playback head position'"
-							// ここでは、選択されているかどうかは確認せず、時間位置にあるものは全て拾う。
-
-							g_capturedKeyframes.push({
-								property: prop,
-								keyIndex: nearestKeyIndex,
-								originalTime: keyTime,
-								layerChain: layerChain.slice() // Pathを保存
-							});
-						} catch (e) {
-							// NOP
-						}
-					}
-				}
-			}
-		} else if (prop.propertyType === PropertyType.NAMED_GROUP || prop.propertyType === PropertyType.INDEXED_GROUP) {
-			// グループの場合、再帰
-			scanProperties(prop, time, layerChain);
-		}
-	}
-}
-
-
-function moveKeyframes() {
-	app.beginUndoGroup('Move Keyframes Hierarchy');
-	try {
-		var rootComp = app.project.activeItem;
-		if (!(rootComp instanceof CompItem)) {
-			return JSON.stringify({ status: 'error', message: 'コンポジションを選択してください。' });
-		}
-
-		var rootTime = rootComp.time;
-		var movedCount = 0;
-
-		for (var i = 0; i < g_capturedKeyframes.length; i++) {
-			var item = g_capturedKeyframes[i];
-			var prop = item.property;
-
-			// プロパティ有効性チェック
-			try {
-				if (!prop.isValid) continue;
-				if (prop.numKeys === 0) continue;
-			} catch (e) { continue; }
-
-			// ルート時間からローカル時間に変換
-			var targetTime = rootTime;
-
-			for (var j = 0; j < item.layerChain.length; j++) {
-				var layer = item.layerChain[j];
-				try {
-					if (layer.timeRemapEnabled) {
-						// タイムリマップ: 親時間におけるリマップ値が子の時間
-						targetTime = layer.property('Time Remap').valueAtTime(targetTime, false);
-					} else {
-						targetTime = (targetTime - layer.startTime) * (100 / layer.stretch);
-					}
-				} catch (e) {
-					// レイヤー喪失等
-				}
-			}
-
-			// 移動処理
-			// 1. 元のキーを探す (収集時と同じ時間にあるか？)
-			var currentIndex = 0;
-			// まずitem.keyIndexを確認
-			if (prop.numKeys >= item.keyIndex && Math.abs(prop.keyTime(item.keyIndex) - item.originalTime) < 0.001) {
-				currentIndex = item.keyIndex;
-			} else {
-				// インデックスずれの可能性
-				currentIndex = prop.nearestKeyIndex(item.originalTime);
-				if (Math.abs(prop.keyTime(currentIndex) - item.originalTime) > 0.001) {
-					// キーが見つからない、移動済み、削除済み
-					continue;
-				}
-			}
-
-			// 元の時間と移動後の時間がほぼ同じなら何もしない
-			if (Math.abs(targetTime - item.originalTime) < 0.001) continue;
-
-			// キー情報の抽出・コピー
-			var keyVal, inInterp, outInterp;
-			var inTan, outTan, spatialInTan, spatialOutTan;
-			var isSpatial = (prop.propertyValueType === PropertyValueType.TwoD_SPATIAL || prop.propertyValueType === PropertyValueType.ThreeD_SPATIAL);
-			var roving = false;
-			var tempAutoBezier, temporalContinuous;
-
-			// コピー
-			keyVal = prop.keyValue(currentIndex);
-			inInterp = prop.keyInInterpolationType(currentIndex);
-			outInterp = prop.keyOutInterpolationType(currentIndex);
-
-			if (inInterp !== KeyframeInterpolationType.HOLD && inInterp !== KeyframeInterpolationType.LINEAR) {
-				inTan = prop.keyInTemporalEase(currentIndex);
-			}
-			if (outInterp !== KeyframeInterpolationType.HOLD && outInterp !== KeyframeInterpolationType.LINEAR) {
-				outTan = prop.keyOutTemporalEase(currentIndex);
-			}
-
-			if (isSpatial) {
-				spatialInTan = prop.keyInSpatialTangent(currentIndex);
-				spatialOutTan = prop.keyOutSpatialTangent(currentIndex);
-				roving = prop.keyRoving(currentIndex);
-			}
-
-			tempAutoBezier = prop.keyTemporalAutoBezier(currentIndex);
-			temporalContinuous = prop.keyTemporalContinuous(currentIndex);
-
-			// 削除
-			prop.removeKey(currentIndex);
-
-			// 追加
-			var newKeyIndex = prop.addKey(targetTime);
-
-			// 値・補間設定
-			if (keyVal !== null) prop.setValueAtKey(newKeyIndex, keyVal);
-
-			if (inInterp && outInterp) {
-				prop.setInterpolationTypeAtKey(newKeyIndex, inInterp, outInterp);
-			}
-
-			if (inTan && outTan) {
-				prop.setTemporalEaseAtKey(newKeyIndex, inTan, outTan);
-			}
-
-			if (isSpatial) {
-				prop.setSpatialTangentsAtKey(newKeyIndex, spatialInTan, spatialOutTan);
-				prop.setRovingAtKey(newKeyIndex, roving); // Roving設定
-			}
-
-			prop.setTemporalAutoBezierAtKey(newKeyIndex, tempAutoBezier);
-			prop.setTemporalContinuousAtKey(newKeyIndex, temporalContinuous);
-
-			// 最後に選択
-			prop.setSelectedAtKey(newKeyIndex, true);
-
-			movedCount++;
-		}
-
-		return JSON.stringify({ status: 'success', count: movedCount });
-
-	} catch (e) {
-		return JSON.stringify({ status: 'error', message: e.toString() + ' (Line: ' + e.line + ')' });
-	} finally {
-		app.endUndoGroup();
-	}
-}
-
 function moveTimeToSelectedLayerInPoint() {
 	var comp = app.project.activeItem;
 	if (!comp || !(comp instanceof CompItem)) {
@@ -950,7 +926,8 @@ function moveTimeToSelectedLayerInPoint() {
 	}
 	var selectedLayers = comp.selectedLayers;
 	if (selectedLayers.length > 0) {
-		comp.time = selectedLayers[0].inPoint;
+		// イン点がフレーム間にあると、現在の時間に打ったキーが 1 フレーム遅れて効くため、フレーム境界に合わせる
+		comp.time = snapTimeToFrame(selectedLayers[0].inPoint, comp.frameDuration);
 		return "true";
 	}
 	return "false";
@@ -1613,12 +1590,6 @@ function silenceCutRipple(comp, pieces) {
 // 音声ファイル名から正規表現で抽出した文字列と前方一致する名前のテキストレイヤーに字幕を書き込み、
 // 音声レイヤーの区間内は対象のテキストレイヤーだけを表示する (不透明度のホールドキー)。
 
-// 時刻をフレーム境界に合わせる。浮動小数点誤差はマイクロ秒精度で丸める
-function subtitleSnapToFrame(time, frameDuration) {
-	var frameIndex = Math.round(time / frameDuration);
-	return Math.round(frameIndex * frameDuration * 1000000) / 1000000;
-}
-
 // [t0, t1) にあるキーフレームを削除する
 function subtitleRemoveKeysInRange(prop, t0, t1) {
 	var eps = 0.0001;
@@ -1738,8 +1709,8 @@ function subtitlePrepareLayer(comp, layer, regex, textLayers, result) {
 	txtFile.close();
 
 	// 音声レイヤーの区間 [インポイント, アウトポイント) をフレーム境界に合わせる
-	var startTime = subtitleSnapToFrame(layer.inPoint, comp.frameDuration);
-	var endTime = subtitleSnapToFrame(layer.outPoint, comp.frameDuration);
+	var startTime = snapTimeToFrame(layer.inPoint, comp.frameDuration);
+	var endTime = snapTimeToFrame(layer.outPoint, comp.frameDuration);
 
 	// 掃除前の区間開始時点のスタイルを保持したままテキストだけ書き換える (再生ヘッド位置に依存させない)
 	var sourceText = subtitleSourceText(targetLayer);

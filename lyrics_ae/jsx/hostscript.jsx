@@ -41,12 +41,12 @@ if (typeof JSON.stringify !== 'function') {
 
 // Main Functions
 
-// 秒単位の時間をコンポジションのフレーム境界にスナップする
-// Math.round で整数フレーム番号を確定してから掛け算し、
-// 浮動小数点誤差を 1e-6（マイクロ秒精度）で丸めてフレーム境界に乗せる
+// 秒単位の時間をコンポジションのフレーム境界にスナップする。
+// フレーム時刻は「整数フレーム番号 × フレーム長」で求め、小数の桁では丸めない
+// (例: 30fps の 2 フレーム目 0.0666… を 0.066667 にするとフレーム時刻よりわずかに後ろになり、
+// キーやイン点が 1 フレーム遅れて効く)
 function snapToFrame(timeSec, frameDuration) {
-	var frameIndex = Math.round(timeSec / frameDuration);
-	return Math.round(frameIndex * frameDuration * 1000000) / 1000000;
+	return Math.round(timeSec / frameDuration) * frameDuration;
 }
 
 function importLyricsAsLayers(jsonStr) {

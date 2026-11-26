@@ -26,6 +26,7 @@ document.getElementById('btn-import-preset').addEventListener('click', importPre
 document.getElementById('btn-get-keys').addEventListener('click', getKeyframesFromActiveComp);
 document.getElementById('btn-move-keys').addEventListener('click', moveKeyframesToCurrentTime);
 document.getElementById('btn-delete-keys').addEventListener('click', removeKeyframesAtCurrentTime);
+document.getElementById('btn-snap-keys').addEventListener('click', snapSelectedKeyframesToFrame);
 
 // Subtitle Events
 document.getElementById('btn-subtitle-apply').addEventListener('click', applySubtitles);
@@ -126,6 +127,41 @@ function removeKeyframesAtCurrentTime(e) {
 			clearStatusLater(statusDiv);
 		} else {
 			setStatusError(statusDiv, resultObj.message ? resultObj.message : "削除に失敗、またはキーが見つかりません");
+		}
+	});
+}
+
+function snapSelectedKeyframesToFrame() {
+	var statusDiv = beginStatus("スナップ中...");
+
+	csInterface.evalScript('snapSelectedKeyframesToFrame()', function (res) {
+		var r;
+		try {
+			r = JSON.parse(res);
+		} catch (e) {
+			setStatusError(statusDiv, "スナップに失敗しました: " + res);
+			return;
+		}
+		if (r.status !== "success") {
+			setStatusError(statusDiv, r.message || "スナップに失敗しました");
+			return;
+		}
+
+		var msg;
+		if (r.snapped === 0 && r.failed === 0) {
+			msg = "選択したキーフレームはすべてフレーム上にあります";
+		} else {
+			msg = "スナップ完了 (" + r.snapped + "個";
+			if (r.merged > 0) msg += "、うち" + r.merged + "個は既存キーと重なり統合";
+			if (r.aligned > 0) msg += "、" + r.aligned + "個は移動不要";
+			msg += ")";
+		}
+
+		if (r.failed > 0) {
+			setStatusError(statusDiv, msg + " / 失敗 " + r.failed + "個: " + r.errors.join(" / "));
+		} else {
+			setStatus(statusDiv, 'ok', msg);
+			clearStatusLater(statusDiv);
 		}
 	});
 }
