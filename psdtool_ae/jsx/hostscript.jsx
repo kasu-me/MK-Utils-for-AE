@@ -224,6 +224,29 @@ function snapTimeToFrameIfNear(time, frameDuration) {
 	return Math.abs(snapped - time) < frameDuration * FRAME_SNAP_NEAR_RATIO ? snapped : time;
 }
 
+// キー時刻が指定時刻と一致しているとみなす誤差 (浮動小数点誤差程度)
+var KEY_TIME_TOLERANCE = 1e-9;
+// 打ち直しの最大回数
+var KEY_TIME_MAX_RETRY = 3;
+
+// 指定時刻ちょうどにキーを追加してインデックスを返す。
+// AE 内部の時刻変換で、読み戻したキー時刻が指定時刻からごくわずかにずれることがある
+// (フレーム時刻を指定してもフレームの直後に置かれ、1 フレーム遅れて効く)。
+// ずれていればそのキーを消し、ずれの分だけ逆にずらした時刻で打ち直す。
+// 値・補間などは呼び出し側で設定すること (打ち直すと失われるため)
+function addKeyAtExactTime(prop, time) {
+	var request = time;
+	var keyIndex = prop.addKey(request);
+	for (var n = 0; n < KEY_TIME_MAX_RETRY; n++) {
+		var diff = prop.keyTime(keyIndex) - time;
+		if (Math.abs(diff) < KEY_TIME_TOLERANCE) break;
+		prop.removeKey(keyIndex);
+		request -= diff;
+		keyIndex = prop.addKey(request);
+	}
+	return keyIndex;
+}
+
 function localTimeToRootTime(localTime, layerChain) {
 	var time = localTime;
 	for (var j = layerChain.length - 1; j >= 0; j--) {
@@ -387,7 +410,7 @@ function extractKeyframeData(prop, keyIndex) {
 }
 
 function applyKeyframeData(prop, data) {
-	var newKeyIndex = prop.addKey(data.newLocalTime);
+	var newKeyIndex = addKeyAtExactTime(prop, data.newLocalTime);
 	if (data.value !== null) prop.setValueAtKey(newKeyIndex, data.value);
 
 	// ソーステキストなど停止補間しか使えないプロパティでは、イーズや時間的連続性を設定すると
@@ -1128,9 +1151,10 @@ function lipSyncOpacity(layer) {
 }
 
 function lipSyncSetHoldKey(prop, time, value) {
-	var keyIndex = prop.addKey(time);
+	var keyIndex = addKeyAtExactTime(prop, time);
 	prop.setValueAtKey(keyIndex, value);
 	prop.setInterpolationTypeAtKey(keyIndex, KeyframeInterpolationType.HOLD, KeyframeInterpolationType.HOLD);
+	return keyIndex;
 }
 
 // アクティブなコンポジションと選択レイヤーを返す。実行できない状態なら error にメッセージを入れて返す
@@ -1727,15 +1751,27 @@ function subtitleWriteJob(job, textLayers) {
 		subtitleRemoveKeysInRange(lipSyncOpacity(textLayers[c]), job.startTime, job.endTime);
 	}
 
-	job.sourceText.setValueAtTime(job.startTime, job.textDoc);
+	// setValueAtTime だとキー時刻がフレーム時刻からごくわずかにずれることがあるため、
+	// 時刻を確かめながらキーを追加してから値を入れる
+	var textKey = addKeyAtExactTime(job.sourceText, job.startTime);
+	job.sourceText.setValueAtKey(textKey, job.textDoc);
+	var drift = Math.abs(job.sourceText.keyTime(textKey) - job.startTime);
 
 	// 対象のテキストレイヤーは不透明度を 100 に、それ以外は 0 にする
 	for (var k = 0; k < textLayers.length; k++) {
-		lipSyncSetHoldKey(lipSyncOpacity(textLayers[k]), job.startTime, textLayers[k] === job.target ? 100 : 0);
+		var opacity = lipSyncOpacity(textLayers[k]);
+		var opacityKey = lipSyncSetHoldKey(opacity, job.startTime, textLayers[k] === job.target ? 100 : 0);
+		drift = Math.max(drift, Math.abs(opacity.keyTime(opacityKey) - job.startTime));
 	}
 
-	job.result.status = "ok";
 	job.result.message = job.target.name;
+	if (drift >= KEY_TIME_TOLERANCE) {
+		// 打ち直してもフレームに合わなかった (キー自体は書き込み済み)
+		job.result.status = "warn";
+		job.result.message += " (キーがフレームから " + drift.toExponential(2) + " 秒ずれています)";
+	} else {
+		job.result.status = "ok";
+	}
 }
 
 // ---------------------------------------------------------

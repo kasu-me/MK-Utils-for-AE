@@ -1475,17 +1475,22 @@ function clearStatusLater(statusDiv) {
 // レイヤーごとの処理結果 ([{ layer, status, message }]) をステータス欄に表示する
 function showLayerResults(statusDiv, label, results) {
 	var okCount = 0;
+	var warnLines = [];	// 処理はしたが注意が必要なもの (status: "warn")
 	var lines = [];
 	results.forEach(function (r) {
 		if (r.status === 'ok') {
 			okCount++;
+		} else if (r.status === 'warn') {
+			okCount++;
+			warnLines.push('・' + r.layer + ': ' + r.message);
 		} else {
 			lines.push('・' + r.layer + ': ' + r.message);
 		}
 	});
 	var summary = label + ": " + okCount + "件";
 	if (lines.length > 0) summary += " / 未処理: " + lines.length + "件";
-	setStatus(statusDiv, lines.length === 0 ? 'ok' : (okCount > 0 ? 'warn' : 'error'), [summary].concat(lines).join('\n'));
+	var level = (lines.length === 0 && warnLines.length === 0) ? 'ok' : (okCount > 0 ? 'warn' : 'error');
+	setStatus(statusDiv, level, [summary].concat(warnLines, lines).join('\n'));
 }
 
 // ------ Subtitle ------
