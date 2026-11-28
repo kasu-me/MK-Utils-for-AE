@@ -49,6 +49,40 @@ function snapToFrame(timeSec, frameDuration) {
 	return Math.round(timeSec / frameDuration) * frameDuration;
 }
 
+// 時刻が指定値と一致しているとみなす誤差 (浮動小数点誤差程度) と、打ち直しの最大回数
+var EXACT_TIME_TOLERANCE = 1e-9;
+var EXACT_TIME_MAX_RETRY = 3;
+
+// AE 内部の時刻変換で、キー時刻やイン点を読み戻すと指定時刻からごくわずかにずれていることがある
+// (フレーム時刻を指定してもフレームの直後になり、1 フレーム遅れて効く)。
+// ずれていればその分だけ逆にずらして設定し直す
+
+// 指定時刻ちょうどにキーを追加して値を入れる
+function setKeyAtExactTime(prop, time, value) {
+	var request = time;
+	var keyIndex = prop.addKey(request);
+	for (var n = 0; n < EXACT_TIME_MAX_RETRY; n++) {
+		var diff = prop.keyTime(keyIndex) - time;
+		if (Math.abs(diff) < EXACT_TIME_TOLERANCE) break;
+		prop.removeKey(keyIndex);
+		request -= diff;
+		keyIndex = prop.addKey(request);
+	}
+	prop.setValueAtKey(keyIndex, value);
+}
+
+// レイヤーのイン点・アウト点などを指定時刻ちょうどに設定する
+function setTimeAtExact(time, write, read) {
+	var request = time;
+	write(request);
+	for (var n = 0; n < EXACT_TIME_MAX_RETRY; n++) {
+		var diff = read() - time;
+		if (Math.abs(diff) < EXACT_TIME_TOLERANCE) break;
+		request -= diff;
+		write(request);
+	}
+}
+
 function importLyricsAsLayers(jsonStr) {
 	var lyrics;
 	try {
@@ -71,8 +105,12 @@ function importLyricsAsLayers(jsonStr) {
 
 			var layer = comp.layers.addText(block.text);
 			layer.name     = block.text;
-			layer.inPoint  = snapToFrame(block.startSec, comp.frameDuration);
-			layer.outPoint = snapToFrame(block.endSec,   comp.frameDuration);
+			var inTime  = snapToFrame(block.startSec, comp.frameDuration);
+			var outTime = snapToFrame(block.endSec,   comp.frameDuration);
+			layer.inPoint  = inTime;
+			layer.outPoint = outTime;
+			setTimeAtExact(inTime,  function (t) { layer.inPoint = t; },  function () { return layer.inPoint; });
+			setTimeAtExact(outTime, function (t) { layer.outPoint = t; }, function () { return layer.outPoint; });
 			created++;
 		}
 
@@ -114,7 +152,7 @@ function importLyricsAsKeyframes(jsonStr) {
 		var fd = comp.frameDuration;
 
 		// 最初のブロック開始前を空にするため時刻0に空文字KFを打つ
-		sourceText.setValueAtTime(0, new TextDocument(''));
+		setKeyAtExactTime(sourceText, 0, new TextDocument(''));
 
 		for (var i = 0; i < lyrics.length; i++) {
 			var block = lyrics[i];
@@ -124,13 +162,13 @@ function importLyricsAsKeyframes(jsonStr) {
 			var endSnapped   = snapToFrame(block.endSec,   fd);
 
 			var docStart = new TextDocument(block.text);
-			sourceText.setValueAtTime(startSnapped, docStart);
+			setKeyAtExactTime(sourceText, startSnapped, docStart);
 
 			// 次ブロックの startSec と同時刻なら空文字KFは省略
 			var nextStart = (i + 1 < lyrics.length) ? snapToFrame(lyrics[i + 1].startSec, fd) : null;
 			if (nextStart === null || Math.abs(endSnapped - nextStart) > 0.001) {
 				var docEnd = new TextDocument('');
-				sourceText.setValueAtTime(endSnapped, docEnd);
+				setKeyAtExactTime(sourceText, endSnapped, docEnd);
 			}
 		}
 

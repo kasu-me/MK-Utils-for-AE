@@ -235,16 +235,44 @@ var KEY_TIME_MAX_RETRY = 3;
 // ずれていればそのキーを消し、ずれの分だけ逆にずらした時刻で打ち直す。
 // 値・補間などは呼び出し側で設定すること (打ち直すと失われるため)
 function addKeyAtExactTime(prop, time) {
+	return placeKeyAtExactTime(prop, time, function (t) {
+		return prop.addKey(t);
+	});
+}
+
+// addKey が使えないプロパティ (マーカー等) 用。値ごと setValueAtTime で置き、同じように時刻を確かめる
+function setValueAtExactTime(prop, time, value) {
+	return placeKeyAtExactTime(prop, time, function (t) {
+		prop.setValueAtTime(t, value);
+		return prop.nearestKeyIndex(t);
+	});
+}
+
+// place(t) で時刻 t にキーを置いてそのインデックスを返す関数を受け取り、ずれていれば打ち直す
+function placeKeyAtExactTime(prop, time, place) {
 	var request = time;
-	var keyIndex = prop.addKey(request);
+	var keyIndex = place(request);
 	for (var n = 0; n < KEY_TIME_MAX_RETRY; n++) {
 		var diff = prop.keyTime(keyIndex) - time;
 		if (Math.abs(diff) < KEY_TIME_TOLERANCE) break;
 		prop.removeKey(keyIndex);
 		request -= diff;
-		keyIndex = prop.addKey(request);
+		keyIndex = place(request);
 	}
 	return keyIndex;
+}
+
+// レイヤーのイン点・アウト点・開始時間など、時刻を表す値を指定時刻ちょうどに設定する。
+// キーと同じく、設定した値を読み戻すとわずかにずれていることがあるため、ずれの分だけ逆にずらして設定し直す
+function setTimeAtExact(time, write, read) {
+	var request = time;
+	write(request);
+	for (var n = 0; n < KEY_TIME_MAX_RETRY; n++) {
+		var diff = read() - time;
+		if (Math.abs(diff) < KEY_TIME_TOLERANCE) break;
+		request -= diff;
+		write(request);
+	}
 }
 
 function localTimeToRootTime(localTime, layerChain) {
@@ -580,7 +608,7 @@ function snapKeysOfProperty(prop, frameDuration, result) {
 		}
 		try {
 			if (move.valueOnly) {
-				prop.setValueAtTime(move.newLocalTime, move.value);
+				setValueAtExactTime(prop, move.newLocalTime, move.value);
 			} else {
 				applyKeyframeData(prop, move);
 			}
@@ -810,7 +838,7 @@ function setLayerVisibility(compId, layerIndex, visible) {
 	if (visible) layer.enabled = true;
 
 	// 現在の時間にキーフレームを追加
-	var keyIndex = opacityProp.addKey(time);
+	var keyIndex = addKeyAtExactTime(opacityProp, time);
 	opacityProp.setValueAtKey(keyIndex, value);
 
 	// ホールドキーフレームに設定 (ToggleHoldKeyframe 相当)
@@ -833,7 +861,7 @@ function setRadioVisibility(compId, targetIndex, siblingIndices) {
 	if (targetLayer) targetLayer.enabled = true; // 強制的に有効化
 
 	var tProp = targetLayer.property("Opacity");
-	var tKey = tProp.addKey(time);
+	var tKey = addKeyAtExactTime(tProp, time);
 	tProp.setValueAtKey(tKey, 100);
 	tProp.setInterpolationTypeAtKey(tKey, KeyframeInterpolationType.HOLD, KeyframeInterpolationType.HOLD);
 
@@ -848,7 +876,7 @@ function setRadioVisibility(compId, targetIndex, siblingIndices) {
 		if (layer.name.indexOf("!") === 0) continue;
 
 		var prop = layer.property("Opacity");
-		var key = prop.addKey(time);
+		var key = addKeyAtExactTime(prop, time);
 		prop.setValueAtKey(key, 0);
 		prop.setInterpolationTypeAtKey(key, KeyframeInterpolationType.HOLD, KeyframeInterpolationType.HOLD);
 	}
@@ -876,7 +904,7 @@ function applyVisibilityToCompRaw(comp, items) {
 
 		if (item.visible) layer.enabled = true;
 		var prop = layer.property("Opacity");
-		var keyIndex = prop.addKey(time);
+		var keyIndex = addKeyAtExactTime(prop, time);
 		var val = item.visible ? 100 : 0;
 		prop.setValueAtKey(keyIndex, val);
 		prop.setInterpolationTypeAtKey(keyIndex, KeyframeInterpolationType.HOLD, KeyframeInterpolationType.HOLD);
@@ -1489,6 +1517,9 @@ function silenceCutSetRange(layer, t0, t1) {
 		layer.outPoint = t1;
 		layer.inPoint = t0;
 	}
+	// 読み戻した値がフレーム時刻からわずかにずれていれば合わせ直す
+	setTimeAtExact(t0, function (t) { layer.inPoint = t; }, function () { return layer.inPoint; });
+	setTimeAtExact(t1, function (t) { layer.outPoint = t; }, function () { return layer.outPoint; });
 }
 
 // optionsStr: { compId, ripple, items: [{ index, path, ranges: [[start, end], ...] (ファイル先頭からの秒) }] }
@@ -1603,7 +1634,11 @@ function silenceCutRipple(comp, pieces) {
 		for (var g = 0; g < gaps.length; g++) {
 			if (gaps[g].end <= pieces[p].f0) shift += gaps[g].len;
 		}
-		if (shift > 0) pieces[p].layer.startTime -= shift * comp.frameDuration;
+		if (shift > 0) {
+			var layer = pieces[p].layer;
+			setTimeAtExact(layer.startTime - shift * comp.frameDuration,
+				function (t) { layer.startTime = t; }, function () { return layer.startTime; });
+		}
 	}
 }
 
